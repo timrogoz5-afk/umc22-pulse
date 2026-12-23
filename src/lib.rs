@@ -4,20 +4,23 @@ mod engine;
 mod native;
 pub use native::check_queues;
 mod panel;
+mod reset;
 mod wasapi;
 use asio::*;
 use engine::*;
 use std::{
+    os::windows::io::AsRawHandle,
     ptr::null_mut,
     sync::{
-        atomic::{AtomicU32, Ordering::*},
+        atomic::{AtomicU32, AtomicU8, Ordering::*},
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
 };
 use windows::core::GUID;
-use windows_sys::Win32::Foundation::{
-    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_NOINTERFACE, E_POINTER,
+use windows_sys::Win32::{
+    Foundation::{CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_NOINTERFACE, E_POINTER},
+    System::{LibraryLoader::*, Threading::WaitForSingleObject},
 };
 
 const BAD: i32 = -997;
@@ -59,15 +62,83 @@ static API: Asio = Asio {
     output_ready,
 };
 
+const START_MS: u32 = 5000;
+const GRACE_MS: u32 = 1000;
+// Workers stuck in an external driver call. They keep the device, so no
+// instance may open it again until they return.
+static STALLED: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+fn device_busy() -> bool {
+    let mut list = STALLED.lock().unwrap();
+    list.retain(|handle| !handle.is_finished());
+    !list.is_empty()
+}
+/// Counts a worker as a live COM object while its thread runs our code.
+struct Alive;
+impl Alive {
+    fn new() -> Self {
+        OBJECTS.fetch_add(1, SeqCst);
+        Self
+    }
+}
+impl Drop for Alive {
+    fn drop(&mut self) {
+        OBJECTS.fetch_sub(1, SeqCst);
+    }
+}
+/// Keep this module mapped until the process exits. A detached thread may
+/// still return into it after the host has released its last reference.
+fn pin_module() {
+    let mut module = null_mut();
+    unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            pin_module as *const u16,
+            &mut module,
+        );
+    }
+}
 struct Worker {
     quit: Arc<Event>,
+    ready: Arc<Event>,
+    phase: Arc<AtomicU8>,
+    stats: Arc<Stats>,
     handle: JoinHandle<()>,
 }
 impl Worker {
-    fn stop(self) {
+    fn current(&self) -> bool {
+        self.handle.thread().id() == thread::current().id()
+    }
+    fn ended(&self) -> bool {
+        matches!(self.phase.load(Acquire), ENDED | RESETTING)
+    }
+    /// On return the worker has exited or can make no new calls to the host.
+    /// At most, the host is still inside a reset request that it has received.
+    /// `grace` limits the wait for a startup or a reset request in progress.
+    /// The host may handle that request by waiting for the caller of stop().
+    fn stop(self, grace: u32) {
+        let phase = self.phase.swap(CANCELLED, AcqRel);
         self.quit.signal();
-        if self.handle.thread().id() != thread::current().id() {
+        if phase == STARTING {
+            // Also wake a start() that is still waiting on another thread.
+            self.stats.fail(ABORTED);
+            self.ready.signal();
+        }
+        let thread = self.handle.as_raw_handle();
+        let wait = |ms| unsafe { WaitForSingleObject(thread, ms) } == 0;
+        let mut exited = !self.current() && (phase == ONLINE || wait(grace));
+        // Detach only from a handler that has begun, never from a call to come.
+        while !exited && phase == RESETTING && !self.current() && unsafe { reset::pending(thread) }
+        {
+            exited = wait(1);
+        }
+        if exited {
             let _ = self.handle.join();
+        } else {
+            pin_module();
+            // An ended worker has already released the device.
+            if !matches!(phase, ENDED | RESETTING) {
+                STALLED.lock().unwrap().push(self.handle);
+            }
         }
     }
 }
@@ -152,7 +223,7 @@ impl Object {
 impl Drop for Object {
     fn drop(&mut self) {
         if let Some(worker) = self.state.get_mut().unwrap().worker.take() {
-            worker.stop();
+            worker.stop(GRACE_MS);
         }
         OBJECTS.fetch_sub(1, SeqCst);
     }
@@ -251,14 +322,24 @@ unsafe extern "system" fn error(p: Ptr, out: *mut u8) {
     text.as_ptr().copy_to(out, text.len());
 }
 unsafe extern "system" fn start(p: Ptr) -> i32 {
-    let (ready, stats, notify) = {
+    let (ready, phase, stats, notify) = {
         let mut s = object(p).state.lock().unwrap();
-        if s.worker.is_some() || s.stopping {
+        if s.stopping || s.worker.as_ref().is_some_and(|w| !w.ended()) {
             return INVALID;
+        }
+        // A failed stream needs no explicit stop before the next start.
+        if let Some(worker) = s.worker.take() {
+            worker.stop(0);
         }
         let Some(buf) = s.buffers.clone() else {
             return INVALID;
         };
+        if device_busy() {
+            s.stats = Arc::default();
+            s.stats.status.store(PENDING, Relaxed);
+            s.stats.fail(BUSY);
+            return FAILED;
+        }
         let (Ok(quit), Ok(ready)) = (Event::new(true), Event::new(true)) else {
             return FAILED;
         };
@@ -268,18 +349,41 @@ unsafe extern "system" fn start(p: Ptr) -> i32 {
         stats.status.store(PENDING, Relaxed);
         let notify = buf.cb.msg;
         let engine = Engine::new(buf, stats.clone(), quit.clone(), ready.clone());
-        let Ok(handle) = thread::Builder::new()
-            .name("Pulse".into())
-            .spawn(move || engine.run())
-        else {
+        let phase = engine.phase.clone();
+        let alive = Alive::new();
+        let Ok(handle) = thread::Builder::new().name("Pulse".into()).spawn(move || {
+            let _alive = alive;
+            engine.run()
+        }) else {
             return FAILED;
         };
         s.stats = stats.clone();
-        s.worker = Some(Worker { quit, handle });
-        (ready, stats, notify)
+        s.worker = Some(Worker {
+            quit,
+            ready: ready.clone(),
+            phase: phase.clone(),
+            stats: stats.clone(),
+            handle,
+        });
+        (ready, phase, stats, notify)
     };
-    if !ready.wait(5000) || stats.status.load(Relaxed) != 0 {
-        stop(p);
+    if !ready.wait(START_MS) {
+        // One transition decides between the timeout and going online.
+        if phase
+            .compare_exchange(STARTING, CANCELLED, AcqRel, Acquire)
+            .is_ok()
+        {
+            #[cfg(test)]
+            mock::pause(mock::Point::TimedOut);
+            stats.fail(TIMEOUT);
+        } else {
+            // The winner, online() or stop(), is about to publish the status.
+            ready.wait(u32::MAX);
+        }
+    }
+    // Only online() replaces PENDING with success.
+    if stats.status.load(Relaxed) != 0 {
+        halt(p, false, Some(&stats));
         return FAILED;
     }
     if stats.direct_out.load(Relaxed) != 0
@@ -294,20 +398,24 @@ unsafe extern "system" fn start(p: Ptr) -> i32 {
     }
     0
 }
-unsafe fn halt(p: Ptr, clear: bool) -> i32 {
+/// With `only`, leave a stream alone if the host has already replaced it.
+unsafe fn halt(p: Ptr, clear: bool, only: Option<&Arc<Stats>>) -> i32 {
     let d = object(p);
     let mut s = d.state.lock().unwrap();
     if s.stopping {
         return INVALID;
     }
+    if only.is_some_and(|stats| !Arc::ptr_eq(stats, &s.stats)) {
+        return 0;
+    }
     if let Some(worker) = s.worker.take() {
-        if worker.handle.thread().id() == thread::current().id() {
+        if worker.current() && !worker.ended() {
             s.worker = Some(worker);
             return INVALID;
         }
         s.stopping = true;
         drop(s);
-        worker.stop();
+        worker.stop(GRACE_MS);
         s = d.state.lock().unwrap();
         s.stopping = false;
     }
@@ -317,10 +425,10 @@ unsafe fn halt(p: Ptr, clear: bool) -> i32 {
     0
 }
 unsafe extern "system" fn stop(p: Ptr) -> i32 {
-    halt(p, false)
+    halt(p, false, None)
 }
 unsafe extern "system" fn dispose(p: Ptr) -> i32 {
-    halt(p, true)
+    halt(p, true, None)
 }
 unsafe extern "system" fn channels(p: Ptr, a: *mut i32, b: *mut i32) -> i32 {
     if a.is_null() || b.is_null() {

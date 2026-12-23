@@ -4,6 +4,12 @@
 
 [Installation](README.md#getting-started) · [Diagnostics](docs/technical.md#diagnostics) · [Tags](https://github.com/timrogoz5-afk/umc22-pulse/tags)
 
+## Unreleased
+
+- A driver that hangs during startup no longer blocks the host. Start fails after about 6 seconds at most, and the device stays reserved until the stuck call returns.
+- After a stream error the host can stop, recreate buffers and start again directly from the reset request.
+- WASAPI shared reports an error if playback stalls for 2 seconds while capture keeps running.
+
 ## [4.0.0](https://github.com/timrogoz5-afk/umc22-pulse/releases/tag/v4.0)
 
 - Rewrote the driver, control panel and diagnostic tools in Rust. Kept the same CLSID, driver name, settings format, five buffer sizes and two mono inputs.

@@ -3,7 +3,10 @@ use std::{
     cell::UnsafeCell,
     ptr::null_mut,
     sync::{
-        atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicI32, AtomicU32, AtomicU64, AtomicU8,
+            Ordering::{AcqRel, Acquire, Relaxed},
+        },
         Arc,
     },
 };
@@ -17,6 +20,24 @@ pub const DELAY: usize = 96;
 pub const CAP: usize = 16384;
 pub const FAIL: i32 = 0x80004005u32 as i32;
 pub const PENDING: i32 = 0x8000000au32 as i32;
+pub const ABORTED: i32 = 0x80004004u32 as i32;
+pub const TIMEOUT: i32 = 0x800705b4u32 as i32;
+pub const BUSY: i32 = 0x800700aau32 as i32;
+// Worker phases. Every transition is atomic, so the worker and the thread that
+// stops it always agree on whether the host may still be called.
+/// The device is opening. The host has not been called yet.
+pub const STARTING: u8 = 0;
+/// The stream runs and may call the host until the worker is joined.
+pub const ONLINE: u8 = 1;
+/// The owner stopped the worker. It must not enter the host again after this
+/// phase unless it was already ONLINE and the owner joins it.
+pub const CANCELLED: u8 = 2;
+/// The stream failed and released the device. The host has not been asked for a
+/// reset yet, and a stop in this phase withdraws the request.
+pub const ENDED: u8 = 3;
+/// The worker is delivering the reset request, its last call to the host. The
+/// host may stop, dispose and restart from inside it.
+pub const RESETTING: u8 = 4;
 pub struct Event(pub Ptr);
 // Kernel events may be signalled and waited on by different threads.
 unsafe impl Sync for Event {}
@@ -99,6 +120,16 @@ impl Stats {
         }
         (if inputs { a as i32 } else { 0 }, b as i32)
     }
+    /// Record why startup failed. The first reason wins.
+    pub fn fail(&self, code: i32) {
+        if self
+            .status
+            .compare_exchange(PENDING, code, AcqRel, Relaxed)
+            .is_ok()
+        {
+            self.errors.fetch_add(1, Relaxed);
+        }
+    }
     pub fn gap(&self, kind: &AtomicU32) {
         kind.fetch_add(1, Relaxed);
         self.gaps.fetch_add(1, Relaxed);
@@ -173,6 +204,7 @@ pub struct Engine {
     pub stats: Arc<Stats>,
     pub quit: Arc<Event>,
     pub ready: Arc<Event>,
+    pub phase: Arc<AtomicU8>,
     pub block: Vec<Frame>,
     limiter: Limiter,
     half: usize,
@@ -203,6 +235,7 @@ impl Engine {
             stats,
             quit,
             ready,
+            phase: Arc::default(),
             block,
             limiter: Limiter::new(),
             half: 0,
@@ -210,10 +243,24 @@ impl Engine {
             started: false,
         }
     }
-    pub fn online(&mut self) {
+    fn advance(&self, from: u8, to: u8) -> bool {
+        self.phase
+            .compare_exchange(from, to, AcqRel, Acquire)
+            .is_ok()
+    }
+    /// Enter the running phase. False means that the host already gave up on
+    /// this start: release the device without calling the host.
+    #[must_use]
+    pub fn online(&mut self) -> bool {
+        if !self.advance(STARTING, ONLINE) {
+            return false;
+        }
+        #[cfg(test)]
+        crate::mock::pause(crate::mock::Point::Online);
         self.started = true;
         self.stats.status.store(0, Relaxed);
         self.ready.signal();
+        true
     }
     pub fn mix(&mut self, mut input: impl FnMut() -> Frame) {
         let t = ticks();
@@ -275,18 +322,27 @@ impl Engine {
                 CoUninitialize();
                 result
             };
+            let failed = result.is_err();
             if let Err(code) = result {
-                self.stats.errors.fetch_add(1, Relaxed);
-                self.stats.status.store(code, Relaxed);
-                self.ready.signal();
                 if self.started {
-                    if let Some(msg) = self.buffers.cb.msg {
-                        msg(3, 0, null_mut(), null_mut());
-                    }
+                    self.stats.errors.fetch_add(1, Relaxed);
+                    self.stats.status.store(code, Relaxed);
+                } else {
+                    self.stats.fail(code);
                 }
+                self.ready.signal();
             }
             if !task.is_null() {
                 AvRevertMmThreadCharacteristics(task);
+            }
+            // Last step: the device is closed and this thread has no more work.
+            // A stop that wins either race makes the request unnecessary.
+            if failed && self.advance(ONLINE, ENDED) {
+                #[cfg(test)]
+                crate::mock::pause(crate::mock::Point::Ended);
+                if let Some(msg) = self.buffers.cb.msg {
+                    crate::reset::request(&self.phase, msg);
+                }
             }
         }
     }

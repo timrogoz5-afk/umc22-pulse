@@ -1,5 +1,10 @@
-use crate::engine::*;
-use std::{collections::VecDeque, ptr::null_mut, sync::atomic::Ordering::Relaxed};
+use crate::{asio::Ptr, engine::*};
+use std::{
+    collections::VecDeque,
+    ptr::null_mut,
+    sync::atomic::Ordering::Relaxed,
+    time::{Duration, Instant},
+};
 use windows::{
     core::{Interface, Result, GUID},
     Win32::{
@@ -257,6 +262,47 @@ impl Capture {
         });
     }
 }
+#[derive(Debug, PartialEq)]
+enum Wake {
+    Quit,
+    Render,
+    Capture,
+}
+const STALL: Duration = Duration::from_millis(2000);
+// Time since the endpoint last accepted a block. Capture packets keep waking
+// the worker, so they must neither restart nor hide this deadline.
+struct Watchdog(Instant);
+impl Watchdog {
+    fn new() -> Self {
+        Self(Instant::now())
+    }
+    fn progress(&mut self) {
+        self.0 = Instant::now();
+    }
+    fn check(&self) -> Result<()> {
+        if self.0.elapsed() >= STALL {
+            return Err(E_FAIL.into());
+        }
+        Ok(())
+    }
+    /// `waits` holds quit, render and, when recording, capture events.
+    fn wait(&self, waits: &[Ptr]) -> Result<Wake> {
+        // Round up: a sub-millisecond remainder must not become a busy poll.
+        let left = STALL
+            .saturating_sub(self.0.elapsed())
+            .as_micros()
+            .div_ceil(1000);
+        match unsafe { WaitForMultipleObjects(waits.len() as u32, waits.as_ptr(), 0, left as u32) }
+        {
+            0 => Ok(Wake::Quit),
+            // A late tick may still make progress. The caller decides.
+            1 => Ok(Wake::Render),
+            2 => self.check().map(|_| Wake::Capture),
+            _ => Err(E_FAIL.into()),
+        }
+    }
+}
+
 // Exclusive event streams exchange a whole PCM16 packet on each event.
 // Keep the ASIO block size independent of the USB packet size.
 unsafe fn pcm_stream(dev: IMMDevice, event: &Event) -> Result<(Stream, usize)> {
@@ -318,13 +364,20 @@ pub unsafe fn exclusive(e: &mut Engine) -> Result<()> {
     stats
         .direct_out
         .store((2 * packet + DELAY + n / 2) as u32, Relaxed);
-    e.online();
-    let waits = [e.quit.0, capture.0, tick.0];
+    if !e.online() {
+        return Ok(());
+    }
+    let waits = [e.quit.0, tick.0, capture.0];
+    let mut watchdog = Watchdog::new();
     loop {
-        match WaitForMultipleObjects(3, waits.as_ptr(), 0, 2000) {
-            0 => return Ok(()),
-            1 => queue.drain(&src, n, &stats, true)?,
-            2 => {
+        match watchdog.wait(&waits)? {
+            Wake::Quit => return Ok(()),
+            Wake::Capture => queue.drain(&src, n, &stats, true)?,
+            Wake::Render => {
+                // Consume simultaneous input before mixing this packet.
+                if capture.wait(0) {
+                    queue.drain(&src, n, &stats, true)?;
+                }
                 queue.fill(e, &mut offset, &mut staging);
                 let bytes = sink.GetBuffer(packet as u32)?;
                 for (i, x) in staging.iter().enumerate() {
@@ -334,9 +387,9 @@ pub unsafe fn exclusive(e: &mut Engine) -> Result<()> {
                         .write_unaligned(x.map(|v| (v * 32768.).round() as i16));
                 }
                 sink.ReleaseBuffer(packet as u32, 0)?;
+                watchdog.progress();
                 stats.events.fetch_add(1, Relaxed);
             }
-            _ => return Err(E_FAIL.into()),
         }
     }
 }
@@ -387,21 +440,21 @@ pub unsafe fn run(e: &mut Engine) -> Result<()> {
     sink.GetBuffer(goal as u32)?;
     sink.ReleaseBuffer(goal as u32, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
     out.0.Start()?;
-    e.online();
+    if !e.online() {
+        return Ok(());
+    }
     let waits = [e.quit.0, tick.0, capture.0];
+    let waits = &waits[..if input.is_some() { 3 } else { 2 }];
+    let mut watchdog = Watchdog::new();
     loop {
-        let w =
-            WaitForMultipleObjects(if input.is_some() { 3 } else { 2 }, waits.as_ptr(), 0, 2000);
-        if w == 0 {
+        let wake = watchdog.wait(waits)?;
+        if wake == Wake::Quit {
             return Ok(());
-        }
-        if w != 1 && w != 2 {
-            return Err(E_FAIL.into());
         }
         if let Some((_, src)) = &input {
             queue.drain(src, n, &stats, false)?;
         }
-        if w == 2 {
+        if wake == Wake::Capture {
             continue;
         }
         let pad = out.0.GetCurrentPadding()? as usize;
@@ -418,6 +471,8 @@ pub unsafe fn run(e: &mut Engine) -> Result<()> {
             }
         }
         if pad >= goal {
+            // Ticks alone are not progress if the endpoint consumes nothing.
+            watchdog.check()?;
             continue;
         }
         let count = goal - pad;
@@ -435,6 +490,7 @@ pub unsafe fn run(e: &mut Engine) -> Result<()> {
         let bytes = sink.GetBuffer(count as u32)?;
         std::ptr::copy_nonoverlapping(staging.as_ptr().cast::<u8>(), bytes, count * 8);
         sink.ReleaseBuffer(count as u32, 0)?;
+        watchdog.progress();
     }
 }
 #[test]
@@ -507,6 +563,59 @@ fn respects_engine_constraints() {
     assert_eq!(short_period(480, 48, 480), None);
     assert_eq!(short_period(48, 0, 480), None);
     assert_eq!(short_period(128, 128, 192), None);
+}
+
+#[test]
+fn capture_does_not_hide_stalled_render() {
+    let [quit, tick, capture] = [true, false, false].map(|manual| Event::new(manual).unwrap());
+    let waits = [quit.0, tick.0, capture.0];
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Relaxed) {
+                capture.signal();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let start = Instant::now();
+        let watchdog = Watchdog::new();
+        let mut packets = 0;
+        let result = loop {
+            match watchdog.wait(&waits) {
+                Ok(Wake::Capture) if start.elapsed() < 2 * STALL => packets += 1,
+                other => break other,
+            }
+        };
+        let elapsed = start.elapsed();
+        // Stop stays immediate while capture keeps signalling.
+        quit.signal();
+        let stop = Instant::now();
+        let stopped = Watchdog::new().wait(&waits);
+        let stop = stop.elapsed();
+        done.store(true, Relaxed);
+        assert!(result.is_err());
+        assert!(packets > 50);
+        assert!(elapsed >= STALL && elapsed < STALL + Duration::from_millis(500));
+        assert_eq!(stopped.unwrap(), Wake::Quit);
+        assert!(stop < Duration::from_millis(500));
+    });
+}
+
+#[test]
+fn render_progress_extends_deadline() {
+    let [quit, tick, capture] = [true, false, false].map(|manual| Event::new(manual).unwrap());
+    let waits = [quit.0, tick.0, capture.0];
+    let expired = Instant::now().checked_sub(STALL).unwrap();
+    let mut watchdog = Watchdog(expired);
+    assert!(watchdog.check().is_err());
+    assert!(watchdog.wait(&waits).is_err());
+    // A pending tick gets a chance to render even after the deadline.
+    tick.signal();
+    capture.signal();
+    assert_eq!(watchdog.wait(&waits).unwrap(), Wake::Render);
+    watchdog.progress();
+    assert!(watchdog.check().is_ok());
+    assert_eq!(watchdog.wait(&waits).unwrap(), Wake::Capture);
 }
 
 #[test]

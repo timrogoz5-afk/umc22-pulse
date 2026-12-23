@@ -250,7 +250,8 @@ pub unsafe fn run(e: &mut Engine) -> Result<(), i32> {
         msg: Some(message),
         time: None,
     };
-    if (api.create)(p, hw.as_mut_ptr(), count as i32, size, &cb) != 0 {
+    // Opening may outlive the host's patience. Do not start a cancelled stream.
+    if e.quit.wait(0) || (api.create)(p, hw.as_mut_ptr(), count as i32, size, &cb) != 0 {
         return Err(FAIL);
     }
     let mut session = Session {
@@ -270,11 +271,15 @@ pub unsafe fn run(e: &mut Engine) -> Result<(), i32> {
     *OWNER.write().unwrap() = Some(Bridge::new(e, packet, &hw)?);
     let guard = OWNER.read().unwrap();
     let bridge = guard.as_ref().unwrap();
-    if (api.start)(p) != 0 {
+    if e.quit.wait(0) || (api.start)(p) != 0 {
         return Err(FAIL);
     }
     session.running = true;
-    if !bridge.wake.wait(1500) || e.quit.wait(250) || bridge.reset.load(Acquire) {
+    let waits = [e.quit.0, bridge.wake.0];
+    if WaitForMultipleObjects(2, waits.as_ptr(), 0, 1500) != 1
+        || e.quit.wait(250)
+        || bridge.reset.load(Acquire)
+    {
         return Err(FAIL);
     }
     e.stats.direct_in.store(a as u32 + n as u32, Relaxed);
@@ -282,8 +287,9 @@ pub unsafe fn run(e: &mut Engine) -> Result<(), i32> {
         .direct_out
         .store(b as u32 + (lead(n, packet) - n + DELAY) as u32, Relaxed);
     bridge.streaming.store(true, Release);
-    e.online();
-    let waits = [e.quit.0, bridge.wake.0];
+    if !e.online() {
+        return Ok(());
+    }
     let result = 'stream: loop {
         match WaitForMultipleObjects(2, waits.as_ptr(), 0, 2000) {
             0 => break Ok(()),
