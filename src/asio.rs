@@ -80,3 +80,20 @@ const _: () = {
     assert!(size_of::<Callbacks>() == 32);
     assert!(size_of::<Asio>() == 24 * 8);
 };
+
+pub const SUCCESS: i32 = 0x3f4847a0;
+pub const DIAGNOSTICS: i32 = 0x554d4304;
+pub const STAGES: [&str; 12] = [
+    "", "session", "COM open", "init", "rate", "packet", "format", "buffers", "latency", "start",
+    "warmup", "event",
+];
+pub fn diagnostic([stage, code, value]: [u32; 3]) -> String {
+    if stage == 0 {
+        return String::new();
+    }
+    let label = STAGES.get(stage as usize).unwrap_or(&"unknown");
+    format!("ASIO {label} 0x{code:08X}, value {}", value as i32)
+}
+
+/// Test host only. Require a specific backend without persistent changes.
+pub const TEST_BACKEND: i32 = 0x554d4305;

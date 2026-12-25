@@ -13,6 +13,7 @@ use windows_sys::{
         UI::{Controls::*, Input::KeyboardAndMouse::GetActiveWindow, WindowsAndMessaging::*},
     },
 };
+static ACTIVE: AtomicI32 = AtomicI32::new(-1);
 static RESETS: AtomicI32 = AtomicI32::new(0);
 static CHANGES: AtomicI32 = AtomicI32::new(0);
 static WANTED: AtomicI32 = AtomicI32::new(0);
@@ -39,6 +40,13 @@ unsafe extern "system" fn click(_: HWND, _: u32, timer: usize, _: u32) {
         return;
     }
     KillTimer(null_mut(), timer);
+    ACTIVE.store(
+        (201..=205)
+            .find(|id| IsDlgButtonChecked(h, *id) != 0)
+            .unwrap_or(200)
+            - 201,
+        Relaxed,
+    );
     let v = BUTTON.load(Relaxed);
     if v >= 0 {
         CheckRadioButton(h, 201, 205, 201 + (v & 7));
@@ -58,8 +66,7 @@ unsafe fn test() {
     assert_eq!(h.size(), 512);
     assert_eq!(h.channels(), (2, 2));
     assert_ne!((h.api.start)(p), 0);
-    assert_ne!((h.api.can_rate)(p, 44100.), 0);
-    assert_eq!((h.api.can_rate)(p, 48000.), 0);
+    assert_eq!((h.api.can_rate)(p, 96000.), -995);
     let mut buf = stereo();
     let cb = Callbacks {
         swap: Some(swap),
@@ -67,6 +74,11 @@ unsafe fn test() {
         ..Default::default()
     };
     assert_ne!((h.api.create)(p, buf.as_mut_ptr(), 2, 129, &cb), 0);
+    assert_eq!((h.api.create)(p, buf.as_mut_ptr(), 2, 128, &cb), 0);
+    apply(&h, -1);
+    assert_eq!(ACTIVE.load(Relaxed), 0);
+    assert_eq!(h.size(), 512);
+    assert_eq!((h.api.dispose)(p), 0);
     let mut create = || {
         assert_eq!((h.api.create)(p, buf.as_mut_ptr(), 2, h.size(), &cb), 0);
         assert_ne!((h.api.create)(p, buf.as_mut_ptr(), 2, h.size(), &cb), 0);

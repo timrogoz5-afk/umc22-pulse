@@ -75,6 +75,36 @@ fn containers() -> Vec<String> {
 fn matches_device(ids: &[String], id: &str) -> bool {
     ids.iter().any(|v| v.eq_ignore_ascii_case(id))
 }
+const PAIR_ERROR: windows::core::HRESULT = windows::core::HRESULT(0x80070490u32 as i32);
+fn selected_ids(mut ids: Vec<String>, selected: &str) -> Vec<String> {
+    if !selected.is_empty() {
+        ids.retain(|v| v.eq_ignore_ascii_case(selected));
+    }
+    ids
+}
+fn candidates() -> Vec<String> {
+    selected_ids(containers(), &crate::panel::card())
+}
+pub fn cards() -> Vec<String> {
+    std::thread::spawn(|| unsafe {
+        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+            return vec![];
+        }
+        let result = active_cards().unwrap_or_default();
+        CoUninitialize();
+        result
+    })
+    .join()
+    .unwrap_or_default()
+}
+unsafe fn active_cards() -> Result<Vec<String>> {
+    let d: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let mut ids = containers();
+    ids.retain(|id| endpoint(&d, eRender, std::slice::from_ref(id)).is_ok());
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
 unsafe fn endpoint(
     devices: &IMMDeviceEnumerator,
     flow: EDataFlow,
@@ -94,21 +124,70 @@ unsafe fn endpoint(
 
         if matches_device(ids, &id) {
             if found.is_some() {
-                return Err(E_FAIL.into());
+                return Err(PAIR_ERROR.into());
             }
             found = Some((device, id));
         }
     }
-    found.ok_or(E_FAIL.into())
+    found.ok_or(PAIR_ERROR.into())
 }
-fn short_period(min: u32, step: u32, max: u32) -> Option<u32> {
-    if step == 0 || step > 480 || min >= 480 {
+unsafe fn pair(d: &IMMDeviceEnumerator, inputs: bool) -> Result<(IMMDevice, Option<IMMDevice>)> {
+    let (render, id) = endpoint(d, eRender, &candidates())?;
+    let input = if inputs {
+        Some(endpoint(d, eCapture, &[id])?.0)
+    } else {
+        None
+    };
+    Ok((render, input))
+}
+pub unsafe fn supports(hz: u32, inputs: bool, routes: Routes) -> bool {
+    let probe = || -> Result<bool> {
+        let d: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let (out, mic) = pair(&d, inputs)?;
+        let mut shared = routes.shared;
+        let mut pcm = routes.exclusive;
+        for dev in std::iter::once(out).chain(mic) {
+            let c: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+            if pcm {
+                pcm = c
+                    .IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &pcm_format(hz), None)
+                    .0
+                    == 0
+            }
+            if let Ok(fmt) = c.GetMixFormat() {
+                shared &= compatible(fmt, hz);
+                CoTaskMemFree(Some(fmt.cast()));
+            } else {
+                shared = false
+            }
+        }
+        Ok(shared || pcm)
+    };
+    probe().unwrap_or(false)
+}
+fn short_period(min: u32, step: u32, max: u32, hz: u32) -> Option<u32> {
+    let ceiling = hz / 100;
+    if step == 0 || step > ceiling || min >= ceiling {
         return None;
     }
-    let period = min.max(144).div_ceil(step) * step;
-    (period < 480 && period <= max).then_some(period)
+    let period = min.max((hz * 3).div_ceil(1000)).div_ceil(step) * step;
+    (period < ceiling && period <= max).then_some(period)
+}
+unsafe fn compatible(fmt: *const WAVEFORMATEX, hz: u32) -> bool {
+    let f = *fmt;
+    let float = f.wFormatTag == 3
+        || (f.wFormatTag == 0xfffe && f.cbSize >= 22 && {
+            let sub = (*fmt.cast::<WAVEFORMATEXTENSIBLE>()).SubFormat;
+            sub == GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71)
+        });
+    float
+        && f.nChannels == 2
+        && f.nSamplesPerSec == hz
+        && f.wBitsPerSample == 32
+        && f.nBlockAlign == 8
 }
 unsafe fn open(
+    hz: u32,
     dev: IMMDevice,
     event: &Event,
     frames: usize,
@@ -117,18 +196,7 @@ unsafe fn open(
 ) -> Result<IAudioClient> {
     let mut client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
     let fmt = client.GetMixFormat()?;
-    let f = *fmt;
-    let float = f.wFormatTag == 3
-        || (f.wFormatTag == 0xfffe && f.cbSize >= 22 && {
-            let sub = (*fmt.cast::<WAVEFORMATEXTENSIBLE>()).SubFormat;
-            sub == GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71)
-        });
-    let result = if float
-        && f.nChannels == 2
-        && f.nSamplesPerSec == 48000
-        && f.wBitsPerSample == 32
-        && f.nBlockAlign == 8
-    {
+    let result = if compatible(fmt, hz) {
         // A shared endpoint may be locked to another period by a running app.
         // Retry with a fresh client and the normal shared buffer in that case.
         let fast = || -> Result<u32> {
@@ -138,7 +206,7 @@ unsafe fn open(
             let c = client.cast::<IAudioClient3>()?;
             let (mut default, mut step, mut min, mut max) = (0, 0, 0, 0);
             c.GetSharedModeEnginePeriod(fmt, &mut default, &mut step, &mut min, &mut max)?;
-            let p = short_period(min, step, max).ok_or(E_FAIL)?;
+            let p = short_period(min, step, max, hz).ok_or(E_FAIL)?;
             c.InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, p, fmt, None)?;
             Ok(p)
         };
@@ -153,7 +221,7 @@ unsafe fn open(
                 client.Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
                     AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                    frames as i64 * 10000000 / 48000,
+                    frames as i64 * 10000000 / hz as i64,
                     0,
                     fmt,
                     None,
@@ -305,17 +373,20 @@ impl Watchdog {
 
 // Exclusive event streams exchange a whole PCM16 packet on each event.
 // Keep the ASIO block size independent of the USB packet size.
-unsafe fn pcm_stream(dev: IMMDevice, event: &Event) -> Result<(Stream, usize)> {
-    let c: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
-    let fmt = WAVEFORMATEX {
+fn pcm_format(hz: u32) -> WAVEFORMATEX {
+    WAVEFORMATEX {
         wFormatTag: 1,
         nChannels: 2,
-        nSamplesPerSec: 48000,
-        nAvgBytesPerSec: 192000,
+        nSamplesPerSec: hz,
+        nAvgBytesPerSec: hz * 4,
         nBlockAlign: 4,
         wBitsPerSample: 16,
         cbSize: 0,
-    };
+    }
+}
+unsafe fn pcm_stream(dev: IMMDevice, event: &Event, hz: u32) -> Result<(Stream, usize)> {
+    let c: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+    let fmt = pcm_format(hz);
     let mut min = 0;
     c.GetDevicePeriod(None, Some(&mut min))?;
     let duration = min.max(30000);
@@ -335,14 +406,53 @@ unsafe fn pcm_stream(dev: IMMDevice, event: &Event) -> Result<(Stream, usize)> {
     Ok((Stream(c), frames))
 }
 
+// IAudioClock gives device ticks and the corresponding QPC in 100 ns units.
+// Convert the absolute frame count, never a sum of rounded block durations.
+struct Timeline {
+    clock: IAudioClock,
+    freq: u64,
+    submitted: u64,
+}
+impl Timeline {
+    unsafe fn new(out: &Stream) -> Result<Self> {
+        let clock: IAudioClock = out.0.GetService()?;
+        let freq = clock.GetFrequency()?;
+        if freq == 0 {
+            return Err(E_FAIL.into());
+        }
+        Ok(Self {
+            clock,
+            freq,
+            submitted: 0,
+        })
+    }
+    unsafe fn anchor(&mut self, e: &mut Engine, count: usize) -> Result<()> {
+        let (mut position, mut qpc) = (0, 0);
+        self.clock.GetPosition(&mut position, Some(&mut qpc))?;
+        if qpc == 0 {
+            return Err(E_FAIL.into());
+        }
+        let hz = e.stats.rate() as u128;
+        let elapsed = (position as u128 * 1_000_000_000 / self.freq as u128) as u64;
+        let now = qpc * 100;
+        let origin = now.saturating_sub(elapsed);
+        // Reset the mapping when the endpoint has consumed more than a full refill.
+        let latest = now
+            .saturating_sub(((self.submitted + count as u64) as u128 * 1_000_000_000 / hz) as u64);
+        e.clock_origin = Some(origin.max(latest));
+        self.submitted += count as u64;
+        Ok(())
+    }
+}
 pub unsafe fn exclusive(e: &mut Engine) -> Result<()> {
     let d: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-    let (render, id) = endpoint(&d, eRender, &containers())?;
-    let input = endpoint(&d, eCapture, &[id])?.0;
+    let (render, input) = pair(&d, true)?;
+    let input = input.ok_or(PAIR_ERROR)?;
     let tick = Event::new(false).map_err(|_| E_FAIL)?;
     let capture = Event::new(false).map_err(|_| E_FAIL)?;
-    let (out, packet) = pcm_stream(render, &tick)?;
-    let (mic, chunk) = pcm_stream(input, &capture)?;
+    let (out, packet) = pcm_stream(render, &tick, e.stats.rate())?;
+    let (mic, chunk) = pcm_stream(input, &capture, e.stats.rate())?;
+    let mut timeline = Timeline::new(&out)?;
     let sink: IAudioRenderClient = out.0.GetService()?;
     let src: IAudioCaptureClient = mic.0.GetService()?;
     let n = e.buffers.n;
@@ -363,7 +473,7 @@ pub unsafe fn exclusive(e: &mut Engine) -> Result<()> {
     stats.direct_in.store((n + 2 * chunk) as u32, Relaxed);
     stats
         .direct_out
-        .store((2 * packet + DELAY + n / 2) as u32, Relaxed);
+        .store((2 * packet + stats.delay() + n / 2) as u32, Relaxed);
     if !e.online() {
         return Ok(());
     }
@@ -378,6 +488,7 @@ pub unsafe fn exclusive(e: &mut Engine) -> Result<()> {
                 if capture.wait(0) {
                     queue.drain(&src, n, &stats, true)?;
                 }
+                timeline.anchor(e, packet)?;
                 queue.fill(e, &mut offset, &mut staging);
                 let bytes = sink.GetBuffer(packet as u32)?;
                 for (i, x) in staging.iter().enumerate() {
@@ -399,20 +510,23 @@ pub unsafe fn run(e: &mut Engine) -> Result<()> {
     let capture = Event::new(false).map_err(|_| E_FAIL)?;
     let n = e.buffers.n;
     let stats = e.stats.clone();
-    let (render, id) = endpoint(&devices, eRender, &containers())?;
+    let (render, mic) = pair(&devices, e.buffers.recording())?;
     let out = Stream(open(
+        stats.rate(),
         render,
         &tick,
-        stats.target(n).max(1440),
+        stats.target(n).max(stats.rate() as usize * 3 / 100),
         &stats.render_period,
         n < 512,
     )?);
+    let mut timeline = Timeline::new(&out)?;
     let sink: IAudioRenderClient = out.0.GetService()?;
     let input = if e.buffers.recording() {
         let stream = Stream(open(
-            endpoint(&devices, eCapture, &[id])?.0,
+            stats.rate(),
+            mic.ok_or(PAIR_ERROR)?,
             &capture,
-            4800,
+            stats.rate() as usize / 10,
             &stats.capture_period,
             n < 512,
         )?);
@@ -423,13 +537,9 @@ pub unsafe fn run(e: &mut Engine) -> Result<()> {
         None
     };
     let capacity = out.0.GetBufferSize()? as usize;
-    let period = stats.period();
-    let adaptive = n < 512 && capacity >= 3 * period;
-    let mut goal = if adaptive {
-        3 * period
-    } else {
-        capacity.min(stats.target(n))
-    };
+    // Fix the reserve for the entire session, including warm-up and xruns.
+    let goal = capacity.min(stats.target(n));
+    stats.goal.store(goal as u32, Relaxed);
     let mut staging = vec![[0.; 2]; goal];
     let mut queue = Capture {
         fifo: VecDeque::with_capacity(CAP),
@@ -458,32 +568,17 @@ pub unsafe fn run(e: &mut Engine) -> Result<()> {
             continue;
         }
         let pad = out.0.GetCurrentPadding()? as usize;
-        if adaptive {
-            if stats.events.load(Relaxed) < 24 {
-                if pad < 2 * period {
-                    stats.extra.store(period as u32, Relaxed);
-                }
-            } else {
-                if pad == 0 {
-                    stats.extra.store(period as u32, Relaxed);
-                }
-                goal = stats.target(n);
-            }
-        }
         if pad >= goal {
             // Ticks alone are not progress if the endpoint consumes nothing.
             watchdog.check()?;
             continue;
         }
         let count = goal - pad;
+        timeline.anchor(e, count)?;
         queue.fill(e, &mut offset, &mut staging[..count]);
         let pad = out.0.GetCurrentPadding()?;
         if pad == 0 {
             stats.empty.fetch_add(1, Relaxed);
-            if adaptive {
-                stats.extra.store(period as u32, Relaxed);
-                goal = 3 * period;
-            }
         }
         stats.minimum.fetch_min(pad, Relaxed);
         stats.events.fetch_add(1, Relaxed);
@@ -508,9 +603,7 @@ fn enumerate_card() {
         {
             let d: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
-            for flow in [eRender, eCapture] {
-                endpoint(&d, flow, &containers()).unwrap();
-            }
+            pair(&d, true).unwrap();
         }
         CoUninitialize();
     }
@@ -526,17 +619,17 @@ fn capture_primes_recovers_and_counts_once() {
         let event = || Arc::new(Event::new(true).unwrap());
         let mut e = Engine::new(Arc::new(b), Arc::default(), event(), event());
         let mut q = Capture {
-            fifo: VecDeque::from(vec![[0.5, -0.5]; reserve(n) + n - 1]),
+            fifo: VecDeque::from(vec![[0.5, -0.5]; reserve(n, 48000) + n - 1]),
             primed: false,
             next: None,
         };
         q.mix(&mut e);
         assert!(!q.primed);
-        assert_eq!(q.fifo.len(), reserve(n) + n - 1);
+        assert_eq!(q.fifo.len(), reserve(n, 48000) + n - 1);
         q.fifo.push_back([0.; 2]);
         q.mix(&mut e);
         assert!(q.primed);
-        assert_eq!(q.fifo.len(), reserve(n));
+        assert_eq!(q.fifo.len(), reserve(n, 48000));
         unsafe {
             assert_eq!(*e.buffers.plane(2, 1), 0.5);
             assert_eq!(*e.buffers.plane(3, 1), -0.5);
@@ -550,7 +643,7 @@ fn capture_primes_recovers_and_counts_once() {
         }
         assert_eq!(e.stats.shortages.load(Relaxed), 1);
         assert_eq!(e.stats.gaps.load(Relaxed), 1);
-        q.fifo.resize(n + reserve(n), [0.25; 2]);
+        q.fifo.resize(n + reserve(n, 48000), [0.25; 2]);
         q.mix(&mut e);
         assert!(q.primed);
     }
@@ -558,11 +651,12 @@ fn capture_primes_recovers_and_counts_once() {
 
 #[test]
 fn respects_engine_constraints() {
-    assert_eq!(short_period(48, 48, 480), Some(144));
-    assert_eq!(short_period(192, 96, 480), Some(192));
-    assert_eq!(short_period(480, 48, 480), None);
-    assert_eq!(short_period(48, 0, 480), None);
-    assert_eq!(short_period(128, 128, 192), None);
+    assert_eq!(short_period(44, 1, 441, 44100), Some(133));
+    assert_eq!(short_period(48, 48, 480, 48000), Some(144));
+    assert_eq!(short_period(192, 96, 480, 48000), Some(192));
+    assert_eq!(short_period(480, 48, 480, 48000), None);
+    assert_eq!(short_period(48, 0, 480, 48000), None);
+    assert_eq!(short_period(128, 128, 192, 48000), None);
 }
 
 #[test]
@@ -646,5 +740,54 @@ fn packets_cross_asio_block_boundaries() {
         }
         assert!(q.primed);
         assert_eq!(e.stats.gaps.load(Relaxed), 0);
+    }
+}
+
+#[test]
+fn card_binding() {
+    let ids = vec!["A".into(), "B".into()];
+    assert_eq!(selected_ids(ids.clone(), ""), ids);
+    let chosen = selected_ids(ids.clone(), "a");
+    assert_eq!(chosen, ["A"]);
+    assert!(!matches_device(&chosen, "B"));
+    assert!(selected_ids(vec!["B".into()], "A").is_empty());
+    assert!(selected_ids(ids, "other port").is_empty());
+}
+
+#[test]
+fn batched_clock_and_fixed_goal() {
+    use std::sync::Arc;
+    let ev = || Arc::new(Event::new(true).unwrap());
+    for hz in [44100, 48000] {
+        let mut e = Engine::new(
+            Arc::new(Buffers::new(128, Default::default())),
+            Stats::configured(hz, true),
+            ev(),
+            ev(),
+        );
+        let mut q = Capture {
+            fifo: VecDeque::new(),
+            primed: false,
+            next: None,
+        };
+        let mut offset = 128;
+        let mut packet = [[0.; 2]; 480];
+        let base = 1000000000;
+        e.clock_origin = Some(base);
+        for i in 1..=1000u64 {
+            q.fill(&mut e, &mut offset, &mut packet);
+            let (frame, ns) = e.stats.snapshot();
+            assert_eq!(frame, (i * 480 - 1) / 128 * 128);
+            assert_eq!(ns, base + frame * 1000000000 / hz as u64);
+        }
+    }
+    let s = Stats::configured(48000, false);
+    s.goal.store(s.target(128).min(1440) as u32, Relaxed);
+    for event in 0..50 {
+        s.events.store(event, Relaxed);
+        if event == 30 {
+            s.empty.fetch_add(1, Relaxed);
+        }
+        assert_eq!(s.latency(128, true).1, 1120);
     }
 }

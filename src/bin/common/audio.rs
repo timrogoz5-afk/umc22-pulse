@@ -51,6 +51,15 @@ pub unsafe fn run(mic: bool) -> bool {
     if !mic && mode == "panel" {
         return (api.panel)(p) == 0;
     }
+    if args.iter().any(|a| a == "44100") && (api.set_rate)(p, 44100.) != 0 {
+        eprintln!("44100 Hz unavailable");
+        return false;
+    }
+    let mut hz = 0.;
+    if (api.rate)(p, &mut hz) != 0 {
+        return false;
+    }
+    println!("{hz} Hz");
     let (ins, outs) = h.channels();
     println!(
         "Pulse {}, ASIO inputs {ins}, outputs {outs}, buffer {}",
@@ -126,11 +135,19 @@ pub unsafe fn run(mic: bool) -> bool {
             println!("Speak for 5 seconds. No recording or monitoring.");
         }
         if matches!(mode, "load" | "small-inputs") {
-            LOAD.store(freq as u64 * n as u64 * 3 / 480000, Relaxed);
+            LOAD.store(freq as u64 * n as u64 * 3 / (hz as u64 * 10), Relaxed);
         }
         for _ in 0..if mic { 1 } else { 2 } {
             CALLS.store(0, Relaxed);
-            if (api.start)(p) != 0 {
+            let result = (api.start)(p);
+            let mut diag = [0u32; 3];
+            if (api.future)(p, DIAGNOSTICS, diag.as_mut_ptr().cast()) != SUCCESS {
+                return false;
+            }
+            if diag[0] != 0 {
+                println!("{}", diagnostic(diag));
+            }
+            if result != 0 {
                 let mut msg = [0; 124];
                 (api.error)(p, msg.as_mut_ptr());
                 eprintln!("{}", CStr::from_ptr(msg.as_ptr().cast()).to_string_lossy());
@@ -142,11 +159,13 @@ pub unsafe fn run(mic: bool) -> bool {
             }
             let mut stats = [0u32; 5];
             let mut details = [0u32; 4];
-            if (api.future)(p, 0x554d4301, stats.as_mut_ptr().cast()) != 0 {
+            if (api.future)(p, 0x554d4301, stats.as_mut_ptr().cast()) != SUCCESS {
                 return false;
             }
             if duplex {
-                (api.future)(p, 0x554d4303, details.as_mut_ptr().cast());
+                if (api.future)(p, 0x554d4303, details.as_mut_ptr().cast()) != SUCCESS {
+                    return false;
+                }
                 println!("Discontinuities, shortages, overflows, jumps: {details:?}");
             }
             let (mut a, mut b) = (0, 0);
@@ -154,7 +173,7 @@ pub unsafe fn run(mic: bool) -> bool {
             let calls = CALLS.load(Relaxed);
             let elapsed =
                 LAST.load(Relaxed).saturating_sub(FIRST.load(Relaxed)) as f64 / freq as f64;
-            let delta = (calls as f64 - 1.) * n as f64 - elapsed * 48000.;
+            let delta = (calls as f64 - 1.) * n as f64 - elapsed * hz;
             let [events, min, empty, errors, gaps] = stats;
             let output = if min == u32::MAX {
                 "padding/empty unavailable".to_string()
@@ -172,7 +191,7 @@ pub unsafe fn run(mic: bool) -> bool {
                         println!("Input {}: digital silence", i + 1);
                     }
                 }
-                ok &= calls * n as u64 >= 220000 && PEAK[0].load(Relaxed) > 0;
+                ok &= calls * n as u64 >= (hz * 4.5) as u64 && PEAK[0].load(Relaxed) > 0;
             } else {
                 ok &= (3.7..=4.5).contains(&elapsed) && delta.abs() <= (n + 1440) as f64;
             }

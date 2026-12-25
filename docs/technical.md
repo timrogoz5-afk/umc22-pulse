@@ -4,11 +4,11 @@
 
 [Overview](../README.md) · [Changelog](../CHANGELOG.md)
 
-Pulse exposes two outputs to the ASIO host and two inputs when capture is enabled. The host uses 32-bit floating-point samples. The sample rate is fixed at 48,000 Hz. Pulse performs no resampling.
+Pulse exposes two outputs to the ASIO host and two inputs when capture is enabled. The host uses 32-bit floating-point samples. The DAW can request 48,000 Hz (default) or 44,100 Hz subject to a device probe. Stop streaming before changing rates. Pulse performs no resampling.
 
 ## Connecting to the interface
 
-**BEHRINGER ASIO.** At startup, Pulse tries to open the manufacturer's driver for any of the five buffer sizes. The driver must run at 48 kHz, deliver 32-bit integer samples and use a packet size of at most `max(256, N)`, where `N` is the selected Pulse block size. Pulse allows 250 ms for warm-up after the first packet.
+**BEHRINGER ASIO.** At startup, Pulse tries to open the manufacturer's driver for any of the five buffer sizes. The driver must run at the project rate, deliver 32-bit integer samples and use a packet size of at most `max(256, N)`, where `N` is the selected Pulse block size. Pulse allows 250 ms for warm-up after the first packet.
 
 The manufacturer's driver callback only transfers samples. The Pulse thread assembles an input block and calls the host. For `N ≥ 512`, Pulse allows two block periods to process the mix. At 1024 samples, that works out to about 42.7 ms. For recording with software monitoring, start with 128 or 256 samples.
 
@@ -20,7 +20,11 @@ In a source build, set DWORD `WindowsAudio` to 1 under `HKCU\Software\UMC22 Puls
 
 Pulse pairs active endpoints with USB containers for `VID_08BB&PID_2902`. Capture and playback must belong to the same card. Ambiguous matches fail. Other products with the same chipset may share this ID.
 
-The Windows mix format must be stereo float32 at 48 kHz. For 128 and 256 sample blocks Pulse requests a short IAudioClient3 period starting at 3 ms, falling back to regular shared mode if unavailable. Actual latency depends on the device and queue depths.
+The Windows mix format must be stereo float32 at the project rate. For 128 and 256 sample blocks Pulse requests a short IAudioClient3 period starting at 3 ms, falling back to regular shared mode if unavailable. Actual latency depends on the device and queue depths.
+
+With multiple cards, choose **WASAPI card** in the panel. Pulse saves the USB Container ID as `ContainerId` alongside the profile. A manual selection skips native ASIO. Re-select the card if changing ports changes its ID. **Automatic** restores normal startup order. Playback alone needs no capture endpoint.
+
+The render target stays fixed from warm-up to stop. Block timestamps use the device clock and absolute frame count. **Slow blocks** includes input preparation, the DAW callback and output processing. Profile bit `0x10` bypasses the limiter and removes its delay. Lower playback volume before enabling bypass.
 
 <a id="counters"></a>
 
@@ -34,7 +38,7 @@ The panel refreshes four times per second while the driver is running. The count
 | **Empty** | The queue had too little data for the next output packet | Check the buffer size and plugin load. |
 | **Gaps** | Data loss or a break in the input stream | Check the queue status in `MicCheck.cmd`. |
 | **Slow blocks** | Processing a block took longer than one period | Check individual effects and instruments in the project. |
-| **I/O errors** | An error occurred while starting or running the audio stream | Check USB connectivity, device access and the 48 kHz setting. |
+| **I/O errors** | An error occurred while starting or running the audio stream | Check USB connectivity, device access and the project rate. |
 
 The 3.5 test notes document four runs of `Check.exe small-inputs` with 48-sample Behringer packets. At a buffer size of 128 samples, the driver reported 224 samples of input latency and 617 samples of output latency. At 256, it reported 352 and 681 samples, respectively. All four runs completed without dropouts or errors. These estimates apply to one configuration. The tests did not measure actual round-trip latency through an analog loopback.
 
@@ -48,6 +52,12 @@ cargo fmt --check
 ```
 
 To build a previous version in a separate directory, run `git worktree add --detach ..\umc22-pulse-3.5 v3.5` and then run `build.cmd` in that directory. To install it, close FL Studio and run the corresponding `Install.cmd` as administrator.
+
+## Analog loopback measurement
+
+Enable inputs, close the DAW, disconnect speakers and headphones, switch off phantom power and Direct Monitor, and turn down gain and volume. Connect the left line output to line input 1. Only then run `.\Loopback.exe --analog`. It emits five short test bursts peaking near −30 dBFS without software monitoring. Append `44100` for 44.1 kHz. Check and MicTest accept the same trailing argument.
+
+For each available backend and buffer size, the utility finds the peak normalized correlation and prints the median delay, reported In + Out, signed error (measured minus reported), range and individual delays in frames. Exclusive mode runs only at 128 and 256. Dropouts and weak matches invalidate the measurement. Check remains silent.
 
 ## Diagnostics
 
@@ -68,7 +78,7 @@ Run these checks from the extracted package or build directory. Before running t
 ## Source files
 
 - [lib.rs](../src/lib.rs) and [asio.rs](../src/asio.rs) define the ASIO interface, COM factory and session management.
-- [engine.rs](../src/engine.rs) manages the stream, double buffering and the limiter with 96 samples of lookahead.
+- [engine.rs](../src/engine.rs) manages the stream, double buffering and the limiter with 96 samples of lookahead at 48 kHz or 88 at 44.1 kHz.
 - [native.rs](../src/native.rs) handles direct ASIO and USB queues. [wasapi.rs](../src/wasapi.rs) handles the fallback mode.
 - [panel.rs](../src/panel.rs), [panel.h](../panel.h) and [panel.rc](../panel.rc) define the panel's behavior and appearance.
 - The [utilities](../src/bin), [queue model](../src/queue.rs) and [ASIO simulator](../src/mock.rs) test the DLL and engine.
