@@ -63,6 +63,6 @@
 
 ## Разработка
 
-Для сборки нужны **Rust stable x86_64-pc-windows-msvc**, **Visual Studio 2022 Build Tools** с C++ x64 и **Windows SDK**. Запустите `.\build.cmd` из корня проекта. Скрипт собирает DLL и утилиты, проверяет панель и очереди. Установленная копия остаётся без изменений.
+Для сборки нужны **Rust stable x86_64-pc-windows-msvc**, **Visual Studio 2022 Build Tools** с C++ x64 и **Windows SDK**. Запустите `.\build.cmd` из корня проекта. Скрипт собирает DLL и утилиты, проверяет очереди. Проверку панели ResetTest.exe запускайте отдельно. Она создаёт временный ключ реестра HKCU. Установленная копия остаётся без изменений.
 
 [Устройство драйвера и тесты](technical.ru.md) · [История версий](CHANGELOG.ru.md) · [Все релизы](https://github.com/timrogoz5-afk/umc22-pulse/releases)

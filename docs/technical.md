@@ -51,7 +51,7 @@ cargo fmt --check
 .\build.cmd
 ```
 
-To build a previous version in a separate directory, run `git worktree add --detach ..\umc22-pulse-3.5 v3.5` and then run `build.cmd` in that directory. To install it, close FL Studio and run the corresponding `Install.cmd` as administrator.
+Build in the current checkout. Save local changes before switching branches. The build script keeps Cargo dependencies and temporary files under the project target directory.
 
 ## Analog loopback measurement
 
