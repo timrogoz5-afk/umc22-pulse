@@ -65,6 +65,6 @@ By default, the stereo limiter caps playback peaks at **−1 dBFS** with **2 ms*
 
 ## Build from source
 
-Install **stable Rust** for `x86_64-pc-windows-msvc`, **Visual Studio 2022 Build Tools** with the MSVC x64 toolchain and the **Windows SDK**. Run `.\build.cmd` in the project root. It builds the DLL and utilities, tests the panel and audio queues, and lists the local DLL's inputs. The installed driver stays unchanged.
+Install **stable Rust** for `x86_64-pc-windows-msvc`, **Visual Studio 2022 Build Tools** with the MSVC x64 toolchain and the **Windows SDK**. Run `.\build.cmd` in the project root. It builds the DLL and utilities, tests the audio queues, and lists the local DLL's inputs. Run ResetTest.exe separately to test the panel with a temporary HKCU registry key. The installed driver stays unchanged.
 
 [Driver internals and tests](docs/technical.md) · [Changelog](CHANGELOG.md) · [All releases](https://github.com/timrogoz5-afk/umc22-pulse/releases)
