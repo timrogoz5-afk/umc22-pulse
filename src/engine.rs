@@ -5,7 +5,7 @@ use std::{
     sync::{
         atomic::{
             AtomicI32, AtomicU32, AtomicU64, AtomicU8,
-            Ordering::{AcqRel, Acquire, Relaxed},
+            Ordering::{AcqRel, Acquire, Relaxed, SeqCst},
         },
         Arc,
     },
@@ -80,33 +80,81 @@ pub struct Stats {
     pub overflows: AtomicU32,
     pub jumps: AtomicU32,
     pub slow: AtomicU32,
-    pub extra: AtomicU32,
+    pub goal: AtomicU32,
+    pub hz: u32,
+    pub bypass: bool,
+    pub native_error: [AtomicU32; 3],
+    sequence: AtomicU64,
+    position: AtomicU64,
     pub render_period: AtomicU32,
     pub capture_period: AtomicU32,
     pub direct_in: AtomicU32,
     pub direct_out: AtomicU32,
     pub frames: AtomicU64,
-    pub ns: AtomicU64,
+    ns: AtomicU64,
     pub status: AtomicI32,
 }
 impl Stats {
+    pub fn configured(hz: u32, bypass: bool) -> Arc<Self> {
+        Arc::new(Self {
+            hz,
+            bypass,
+            ..Self::default()
+        })
+    }
+    pub fn rate(&self) -> u32 {
+        if self.hz == 44100 {
+            44100
+        } else {
+            48000
+        }
+    }
+    pub fn delay(&self) -> usize {
+        if self.bypass {
+            0
+        } else {
+            (self.rate() / 500) as usize
+        }
+    }
+    // Single writer. Retry if publication overlaps either load.
+    fn publish(&self, frames: u64, ns: u64) {
+        self.sequence.fetch_add(1, SeqCst);
+        self.position.store(frames, SeqCst);
+        self.ns.store(ns, SeqCst);
+        self.sequence.fetch_add(1, SeqCst);
+    }
+    pub fn snapshot(&self) -> (u64, u64) {
+        loop {
+            let seq = self.sequence.load(SeqCst);
+            let pair = (self.position.load(SeqCst), self.ns.load(SeqCst));
+            if seq & 1 == 0 && seq == self.sequence.load(SeqCst) {
+                return pair;
+            }
+        }
+    }
+    fn budget(&self, elapsed: i64, freq: i64, n: usize) {
+        if elapsed * self.rate() as i64 > freq * n as i64 {
+            self.slow.fetch_add(1, Relaxed);
+        }
+    }
+
     pub fn period(&self) -> usize {
         match self.render_period.load(Relaxed) {
-            0 => 480,
+            0 => (self.rate() / 100) as usize,
             v => v as usize,
         }
     }
     pub fn input_reserve(&self, n: usize) -> usize {
         match self.capture_period.load(Relaxed) {
-            0 => reserve(n),
+            0 => reserve(n, self.rate()),
             v => 2 * v as usize,
         }
     }
     pub fn target(&self, n: usize) -> usize {
         if n < 512 {
-            2 * self.period() + self.extra.load(Relaxed) as usize
+            2 * self.period()
         } else {
-            2 * n + 960
+            2 * n + self.rate() as usize / 50
         }
     }
     pub fn latency(&self, n: usize, inputs: bool) -> (i32, i32) {
@@ -116,7 +164,8 @@ impl Stats {
             a = n + self.input_reserve(n)
         }
         if b == 0 {
-            b = self.target(n) + DELAY + n / 2
+            let goal = self.goal.load(Relaxed) as usize;
+            b = (if goal == 0 { self.target(n) } else { goal }) + self.delay() + n / 2
         }
         (if inputs { a as i32 } else { 0 }, b as i32)
     }
@@ -135,10 +184,31 @@ impl Stats {
         self.gaps.fetch_add(1, Relaxed);
     }
 }
-pub fn reserve(n: usize) -> usize {
-    960 + if n >= 512 { n } else { 0 }
+pub fn reserve(n: usize, hz: u32) -> usize {
+    hz as usize / 50 + if n >= 512 { n } else { 0 }
+}
+#[derive(Clone, Copy)]
+pub struct Routes {
+    pub native: bool,
+    pub exclusive: bool,
+    pub shared: bool,
+}
+impl Routes {
+    pub fn select(forced: u32, inputs: bool, n: usize) -> Self {
+        let mode = if cfg!(test) { 0 } else { crate::panel::mode() };
+        Self {
+            native: if forced == 0 {
+                mode == 0
+            } else {
+                forced == 1 && crate::panel::card().is_empty()
+            },
+            exclusive: (forced == 3 || (forced == 0 && mode == 2)) && inputs && n <= 256,
+            shared: forced == 0 || forced == 2,
+        }
+    }
 }
 pub struct Buffers {
+    pub test_backend: u32,
     pub n: usize,
     pub used: [bool; 4],
     pub cb: Callbacks,
@@ -152,6 +222,7 @@ impl Buffers {
         Self {
             n,
             used: [false; 4],
+            test_backend: 0,
             cb,
             samples: (0..8 * n).map(|_| UnsafeCell::new(0.)).collect(),
         }
@@ -173,10 +244,14 @@ struct Limiter {
     caps: [f32; DELAY + 1],
     pos: usize,
     gain: f32,
+    delay: usize,
+    release: f32,
 }
 impl Limiter {
-    fn new() -> Self {
+    fn new(delay: usize, hz: u32) -> Self {
         Self {
+            delay,
+            release: 0.00026 * 48000. / hz as f32,
             ring: [[0.; 2]; DELAY + 1],
             caps: [1.; DELAY + 1],
             pos: 0,
@@ -186,14 +261,17 @@ impl Limiter {
     fn process(&mut self, x: Frame) -> Frame {
         const MAX: f32 = 0.89125094;
         let x = x.map(|v| if v.is_finite() { v } else { 0. });
+        if self.delay == 0 {
+            return x.map(|v| v.clamp(-1., 1.));
+        }
         let peak = x[0].abs().max(x[1].abs());
         self.ring[self.pos] = x;
         self.caps[self.pos] = if peak > MAX { MAX / peak } else { 1. };
-        self.pos = (self.pos + 1) % (DELAY + 1);
-        let mut gain = self.gain + (1. - self.gain) * 0.00026;
-        for j in 0..=DELAY {
-            let cap = self.caps[(self.pos + j) % (DELAY + 1)];
-            gain = gain.min(cap + (1. - cap) * (j as f32 / DELAY as f32));
+        self.pos = (self.pos + 1) % (self.delay + 1);
+        let mut gain = self.gain + (1. - self.gain) * self.release;
+        for j in 0..=self.delay {
+            let cap = self.caps[(self.pos + j) % (self.delay + 1)];
+            gain = gain.min(cap + (1. - cap) * (j as f32 / self.delay as f32));
         }
         self.gain = gain;
         self.ring[self.pos].map(|v| (v * gain).clamp(-MAX, MAX))
@@ -208,6 +286,7 @@ pub struct Engine {
     pub block: Vec<Frame>,
     limiter: Limiter,
     half: usize,
+    pub clock_origin: Option<u64>,
     freq: i64,
     pub started: bool,
 }
@@ -229,6 +308,7 @@ impl Engine {
         unsafe {
             QueryPerformanceFrequency(&mut freq);
         }
+        let limiter = Limiter::new(stats.delay(), stats.rate());
         let block = vec![[0.; 2]; buffers.n];
         Self {
             buffers,
@@ -237,7 +317,8 @@ impl Engine {
             ready,
             phase: Arc::default(),
             block,
-            limiter: Limiter::new(),
+            limiter,
+            clock_origin: None,
             half: 0,
             freq,
             started: false,
@@ -265,10 +346,14 @@ impl Engine {
     pub fn mix(&mut self, mut input: impl FnMut() -> Frame) {
         let t = ticks();
         let b = &self.buffers;
-        self.stats.ns.store(
-            (t as i128 * 1_000_000_000 / self.freq as i128) as u64,
-            Relaxed,
-        );
+        let frames = self.stats.frames.load(Relaxed);
+        let ns = match self.clock_origin {
+            Some(origin) => {
+                origin + (frames as u128 * 1_000_000_000 / self.stats.rate() as u128) as u64
+            }
+            None => (t as i128 * 1_000_000_000 / self.freq as i128) as u64,
+        };
+        self.stats.publish(frames, ns);
         let [l, r, a, c] = std::array::from_fn(|i| b.plane(i, self.half));
         unsafe {
             l.write_bytes(0, b.n);
@@ -283,13 +368,11 @@ impl Engine {
             if let Some(swap) = b.cb.swap {
                 swap(self.half as i32, 1);
             }
-            if (ticks() - t) * 48000 > self.freq * b.n as i64 {
-                self.stats.slow.fetch_add(1, Relaxed);
-            }
             for (j, out) in self.block.iter_mut().enumerate() {
                 *out = self.limiter.process([*l.add(j), *r.add(j)]);
             }
         }
+        self.stats.budget(ticks() - t, self.freq, b.n);
         self.stats.frames.fetch_add(b.n as u64, Relaxed);
         self.half ^= 1;
     }
@@ -301,21 +384,21 @@ impl Engine {
             let result = if hr.is_err() {
                 Err(hr.0)
             } else {
-                let mode = if cfg!(test) {
-                    0
-                } else {
-                    crate::panel::windows_audio()
-                };
-                let mut result = if mode != 0 {
-                    Err(FAIL)
-                } else {
+                let routes = Routes::select(
+                    self.buffers.test_backend,
+                    self.buffers.recording(),
+                    self.buffers.n,
+                );
+                let mut result = if routes.native {
                     crate::native::run(&mut self)
+                } else {
+                    Err(FAIL)
                 };
                 if !cfg!(test) && result.is_err() && !self.started && !self.quit.wait(0) {
-                    if mode == 2 && self.buffers.recording() && self.buffers.n <= 256 {
+                    if routes.exclusive {
                         result = crate::wasapi::exclusive(&mut self).map_err(|e| e.code().0);
                     }
-                    if result.is_err() && !self.started && !self.quit.wait(0) {
+                    if routes.shared && result.is_err() && !self.started && !self.quit.wait(0) {
                         result = crate::wasapi::run(&mut self).map_err(|e| e.code().0);
                     }
                 }
@@ -349,7 +432,7 @@ impl Engine {
 }
 #[test]
 fn stereo_limiter() {
-    let mut lim = Limiter::new();
+    let mut lim = Limiter::new(96, 48000);
     for i in 0..96000 {
         let x = if i == 0 {
             4.
@@ -367,5 +450,30 @@ fn stereo_limiter() {
     }
     for _ in 0..100 {
         assert!(lim.process([f32::NAN, f32::INFINITY])[0].is_finite());
+    }
+}
+
+#[test]
+fn profiles_and_budget() {
+    for (rate, delay) in [(44100, 88), (48000, 96)] {
+        let normal = Stats::configured(rate, false);
+        let bypass = Stats::configured(rate, true);
+        assert_eq!(
+            normal.latency(128, true).1 - bypass.latency(128, true).1,
+            delay
+        );
+        let mut lim = Limiter::new(0, rate);
+        assert_eq!(lim.process([1., 0.95]), [1., 0.95]);
+        assert_eq!(lim.process([f32::NAN, -2.]), [0., -1.]);
+        let mut lim = Limiter::new(delay as usize, rate);
+        for i in 0..=delay {
+            assert_eq!(
+                lim.process([if i == 0 { 0.5 } else { 0. }; 2]),
+                [if i == delay { 0.5 } else { 0. }; 2]
+            );
+        }
+        normal.budget(95 + 10, rate as i64, 100);
+        normal.budget(100, rate as i64, 100);
+        assert_eq!(normal.slow.load(Relaxed), 1);
     }
 }

@@ -21,8 +21,9 @@ echo Select UMC22 Pulse in FL Studio x64 at 48000 Hz.
 pause
 exit /b 0
 :remove
-reg delete "%asio%" /f /reg:64
-reg delete "%base%" /f /reg:64
+rem Missing keys are fine. Fail closed if access or verification fails.
+powershell.exe -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; $root=[Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine','Registry64'); $failed=0; foreach($key in $env:asio,$env:base){try{$path=$key.Substring(5); $item=$root.OpenSubKey($path); if($item){$item.Dispose(); $root.DeleteSubKeyTree($path,$false)}; if($root.OpenSubKey($path)){throw 'Key still exists'}}catch{Write-Host $key $_; $failed=1}}; exit $failed"
+if errorlevel 1 goto error
 if exist "%dir%\UMC22Pulse.dll" del "%dir%\UMC22Pulse.dll"
 if exist "%dir%\UMC22Pulse.dll" goto error
 pause

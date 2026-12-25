@@ -23,10 +23,10 @@ use windows_sys::Win32::{
     System::{LibraryLoader::*, Threading::WaitForSingleObject},
 };
 
-const BAD: i32 = -997;
-const INVALID: i32 = -998;
+const BAD: i32 = -998;
+const INVALID: i32 = -997;
 const FAILED: i32 = -1000;
-const UNSUPPORTED: i32 = -1001;
+const UNSUPPORTED: i32 = -1000;
 static OBJECTS: AtomicU32 = AtomicU32::new(0);
 static FACTORY_API: Factory = Factory {
     query,
@@ -50,7 +50,7 @@ static API: Asio = Asio {
     sizes,
     can_rate,
     rate,
-    set_rate: can_rate,
+    set_rate,
     clocks,
     clock,
     position,
@@ -144,6 +144,7 @@ impl Worker {
 }
 struct State {
     preferred: u32,
+    hz: u32,
     inputs: bool,
     buffers: Option<Arc<Buffers>>,
     stats: Arc<Stats>,
@@ -162,7 +163,7 @@ impl State {
     fn clear(&mut self) {
         self.buffers = None;
         self.inputs = self.preferred & 8 != 0;
-        self.stats = Arc::default();
+        self.stats = Stats::configured(self.hz, self.preferred & 16 != 0);
     }
 }
 #[repr(C)]
@@ -187,16 +188,17 @@ impl Object {
             factory,
             state: Mutex::new(State {
                 preferred,
+                hz: 48000,
                 inputs: preferred & 8 != 0,
                 buffers: None,
-                stats: Arc::default(),
+                stats: Stats::configured(48000, preferred & 16 != 0),
                 worker: None,
                 stopping: false,
             }),
         }))
         .cast()
     }
-    fn apply(&self, v: u32) -> bool {
+    fn apply(&self, v: u32, device_changed: bool) -> bool {
         // Publish preference before calling the host. A synchronous reset can
         // immediately dispose and recreate buffers, so never hold the mutex here.
         let wanted = 128 << (v & 7);
@@ -204,10 +206,11 @@ impl Object {
             let mut s = self.state.lock().unwrap();
             s.preferred = v;
             let Some(buf) = &s.buffers else {
-                s.inputs = v & 8 != 0;
+                s.clear();
                 return true;
             };
-            let changed = s.inputs != (v & 8 != 0);
+            let changed =
+                s.inputs != (v & 8 != 0) || s.stats.bypass != (v & 16 != 0) || device_changed;
             if !changed && buf.n == wanted {
                 return true;
             }
@@ -318,7 +321,12 @@ unsafe extern "system" fn error(p: Ptr, out: *mut u8) {
         return;
     }
     let code = object(p).state.lock().unwrap().stats.status.load(Relaxed);
-    let text=format!("UMC22 Pulse {code:08X}. Check 48 kHz stereo, USB, device availability and Windows microphone access.\0");
+    let reason = if code as u32 == 0x80070490 {
+        "Select the matching WASAPI card again in the ASIO panel."
+    } else {
+        "Check stereo format, USB, device availability and Windows microphone access."
+    };
+    let text = format!("UMC22 Pulse {code:08X}. {reason}\0");
     text.as_ptr().copy_to(out, text.len());
 }
 unsafe extern "system" fn start(p: Ptr) -> i32 {
@@ -335,7 +343,7 @@ unsafe extern "system" fn start(p: Ptr) -> i32 {
             return INVALID;
         };
         if device_busy() {
-            s.stats = Arc::default();
+            s.stats = Stats::configured(s.hz, s.stats.bypass);
             s.stats.status.store(PENDING, Relaxed);
             s.stats.fail(BUSY);
             return FAILED;
@@ -344,7 +352,7 @@ unsafe extern "system" fn start(p: Ptr) -> i32 {
             return FAILED;
         };
         let (quit, ready) = (Arc::new(quit), Arc::new(ready));
-        let stats = Arc::<Stats>::default();
+        let stats = Stats::configured(s.hz, s.stats.bypass);
         stats.minimum.store(u32::MAX, Relaxed);
         stats.status.store(PENDING, Relaxed);
         let notify = buf.cb.msg;
@@ -386,7 +394,8 @@ unsafe extern "system" fn start(p: Ptr) -> i32 {
         halt(p, false, Some(&stats));
         return FAILED;
     }
-    if stats.direct_out.load(Relaxed) != 0
+    if stats.goal.load(Relaxed) != 0
+        || stats.direct_out.load(Relaxed) != 0
         || stats.render_period.load(Relaxed) != 0
         || stats.capture_period.load(Relaxed) != 0
     {
@@ -454,24 +463,83 @@ unsafe extern "system" fn sizes(p: Ptr, a: *mut i32, b: *mut i32, c: *mut i32, d
         return BAD;
     }
     let n = 128 << (object(p).state.lock().unwrap().preferred & 7);
-    *a = n;
-    *b = n;
+    *a = 128;
+    *b = 2048;
     *c = n;
-    *d = 0;
+    *d = -1;
     0
 }
-unsafe extern "system" fn can_rate(_: Ptr, hz: f64) -> i32 {
-    if hz == 48000. {
+unsafe extern "system" fn can_rate(p: Ptr, hz: f64) -> i32 {
+    if !matches!(hz, 44100. | 48000.) {
+        return -995;
+    }
+    let s = object(p).state.lock().unwrap();
+    if s.worker.is_some() {
+        return if hz == s.hz as f64 { 0 } else { -995 };
+    }
+    let inputs = s.buffers.as_ref().map_or(s.inputs, |b| b.recording());
+    let n = s.size();
+    let forced = s.buffers.as_ref().map_or(0, |b| b.test_backend);
+    drop(s);
+    if supported(hz as u32, inputs, n, forced) {
         0
     } else {
         -995
     }
 }
-unsafe extern "system" fn rate(_: Ptr, hz: *mut f64) -> i32 {
+fn supported(hz: u32, inputs: bool, n: usize, forced: u32) -> bool {
+    if device_busy() {
+        return false;
+    }
+    let (send, recv) = std::sync::mpsc::channel();
+    let alive = Alive::new();
+    let Ok(handle) = thread::Builder::new().spawn(move || unsafe {
+        let _alive = alive;
+        use windows::Win32::System::Com::*;
+        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+            return;
+        }
+        let routes = Routes::select(forced, inputs, n);
+        let ok = (routes.native && native::supports(hz))
+            || (!cfg!(test)
+                && (routes.exclusive || routes.shared)
+                && wasapi::supports(hz, inputs, routes));
+        CoUninitialize();
+        let _ = send.send(ok);
+    }) else {
+        return false;
+    };
+    match recv.recv_timeout(std::time::Duration::from_secs(2)) {
+        Ok(ok) => {
+            let _ = handle.join();
+            ok
+        }
+        Err(_) => {
+            pin_module();
+            STALLED.lock().unwrap().push(handle);
+            false
+        }
+    }
+}
+unsafe extern "system" fn set_rate(p: Ptr, hz: f64) -> i32 {
+    if can_rate(p, hz) != 0 {
+        return -995;
+    }
+    let mut s = object(p).state.lock().unwrap();
+    if s.hz != hz as u32 {
+        if s.worker.is_some() || s.stopping {
+            return INVALID;
+        }
+        s.hz = hz as u32;
+        s.stats = Stats::configured(s.hz, s.stats.bypass);
+    }
+    0
+}
+unsafe extern "system" fn rate(p: Ptr, hz: *mut f64) -> i32 {
     if hz.is_null() {
         return BAD;
     }
-    *hz = 48000.;
+    *hz = object(p).state.lock().unwrap().hz as f64;
     0
 }
 unsafe extern "system" fn clocks(_: Ptr, c: *mut Clock, n: *mut i32) -> i32 {
@@ -502,8 +570,18 @@ unsafe extern "system" fn position(p: Ptr, a: *mut Stamp, b: *mut Stamp) -> i32 
         return BAD;
     }
     let s = object(p).state.lock().unwrap();
-    *a = s.stats.frames.load(Relaxed).into();
-    *b = s.stats.ns.load(Relaxed).into();
+    let (frame, ns) = s.stats.snapshot();
+    *a = frame.into();
+    *b = ns.into();
+    if ns == 0
+        || s.stats.status.load(Acquire) != 0
+        || !s
+            .worker
+            .as_ref()
+            .is_some_and(|w| w.phase.load(Acquire) == ONLINE)
+    {
+        return -996;
+    }
     0
 }
 fn index(ch: i32, input: i32, enabled: bool) -> Option<usize> {
@@ -539,8 +617,10 @@ unsafe extern "system" fn create(
     cb: *const Callbacks,
 ) -> i32 {
     let mut s = object(p).state.lock().unwrap();
-    if s.buffers.is_some()
-        || data.is_null()
+    if s.buffers.is_some() {
+        return INVALID;
+    }
+    if data.is_null()
         || cb.is_null()
         || { (*cb).swap }.is_none()
         || !(1..=4).contains(&count)
@@ -577,9 +657,24 @@ unsafe extern "system" fn future(p: Ptr, code: i32, out: Ptr) -> i32 {
     if out.is_null() {
         return UNSUPPORTED;
     }
-    let s = object(p).state.lock().unwrap();
+    let mut s = object(p).state.lock().unwrap();
+    if code == TEST_BACKEND {
+        let mode = out.cast::<u32>().read_unaligned();
+        if mode > 3 {
+            return BAD;
+        }
+        if s.worker.is_some() {
+            return INVALID;
+        }
+        let Some(buf) = s.buffers.as_mut().and_then(Arc::get_mut) else {
+            return INVALID;
+        };
+        buf.test_backend = mode;
+        return SUCCESS;
+    }
     let t = &s.stats;
     let list: &[&AtomicU32] = match code {
+        DIAGNOSTICS => &[&t.native_error[0], &t.native_error[1], &t.native_error[2]],
         0x554d4301 => &[&t.events, &t.minimum, &t.empty, &t.errors, &t.gaps],
         0x554d4303 => &[&t.discontinuities, &t.shortages, &t.overflows, &t.jumps],
         _ => return UNSUPPORTED,
@@ -587,7 +682,7 @@ unsafe extern "system" fn future(p: Ptr, code: i32, out: Ptr) -> i32 {
     for (i, x) in list.iter().enumerate() {
         out.cast::<u32>().add(i).write_unaligned(x.load(Relaxed));
     }
-    0
+    SUCCESS
 }
 unsafe extern "system" fn output_ready(_: Ptr) -> i32 {
     UNSUPPORTED

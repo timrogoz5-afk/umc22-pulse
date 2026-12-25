@@ -32,7 +32,7 @@ unsafe extern "system" fn sizes(_: Ptr, _: *mut i32, _: *mut i32, n: *mut i32, _
     0
 }
 unsafe extern "system" fn channel(_: Ptr, c: *mut Channel) -> i32 {
-    (*c).kind = 18;
+    (*c).kind = KIND.load(Relaxed);
     0
 }
 unsafe extern "system" fn latency(_: Ptr, a: *mut i32, b: *mut i32) -> i32 {
@@ -97,7 +97,24 @@ unsafe extern "system" fn stop(p: Ptr) -> i32 {
 unsafe extern "system" fn dispose(_: Ptr) -> i32 {
     0
 }
+static RATE: AtomicI32 = AtomicI32::new(48000);
+static KIND: AtomicI32 = AtomicI32::new(18);
+static OPEN_ERROR: AtomicI32 = AtomicI32::new(0);
+unsafe extern "system" fn rate(_: Ptr, out: *mut f64) -> i32 {
+    *out = RATE.load(Relaxed) as f64;
+    0
+}
+unsafe extern "system" fn can_rate(_: Ptr, hz: f64) -> i32 {
+    if RATE.load(Relaxed) as f64 == hz {
+        0
+    } else {
+        -995
+    }
+}
 static TABLE: Asio = Asio {
+    rate,
+    can_rate,
+    set_rate: can_rate,
     release,
     sizes,
     channel,
@@ -109,6 +126,10 @@ static TABLE: Asio = Asio {
     ..API
 };
 pub fn open() -> Result<IUnknown, i32> {
+    let hr = OPEN_ERROR.load(Relaxed);
+    if hr != 0 {
+        return Err(hr);
+    }
     let d = Box::new(Device {
         table: &TABLE,
         planes: std::array::from_fn(|_| Box::new([0; 48])),
@@ -121,6 +142,7 @@ pub fn open() -> Result<IUnknown, i32> {
 /// Places where a test can hold a thread to force a particular interleaving.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Point {
+    BetweenBlocks,
     /// The worker went online but has not published the status yet.
     Online,
     /// The worker published the failure but has not requested a reset yet.
@@ -355,6 +377,7 @@ fn deferred_reset_restarts() {
     unsafe {
         // The usual order: note the request, then recreate on another thread.
         let p = fail_stream(defer);
+        assert_eq!((API.position)(p, &mut Stamp(0, 0), &mut Stamp(0, 0)), -996);
         assert!(status(p) < 0);
         assert_eq!((API.stop)(p), 0);
         assert_eq!((API.dispose)(p), 0);
@@ -507,11 +530,17 @@ fn start_stop_restart() {
             swap: Some(count),
             ..Default::default()
         };
+        {
+            let mut s = crate::object(p).state.lock().unwrap();
+            s.preferred = 10;
+            s.clear();
+        }
         assert_eq!((API.create)(p, b.as_mut_ptr(), 2, 128, &cb), 0);
         for _ in 0..2 {
             CALLS.store(0, Relaxed);
             assert_eq!((API.start)(p), 0);
-            assert_ne!((API.start)(p), 0);
+            assert_eq!((API.start)(p), -997);
+            assert_eq!((API.output_ready)(p), -1000);
             for _ in 0..100 {
                 if CALLS.load(Relaxed) >= 3 {
                     break;
@@ -526,8 +555,8 @@ fn start_stop_restart() {
             assert_eq!(out, 617);
             let mut pos = Stamp(0, 0);
             let mut time = Stamp(0, 0);
-            (API.position)(p, &mut pos, &mut time);
-            assert_eq!(pos.1 as usize, 128 * calls);
+            assert_eq!((API.position)(p, &mut pos, &mut time), -996);
+            assert_eq!(pos.1 as usize, 128 * (calls - 1));
             assert_ne!((time.0, time.1), (0, 0));
         }
         assert_eq!((API.dispose)(p), 0);
@@ -535,4 +564,154 @@ fn start_stop_restart() {
         assert_eq!((API.release)(p), 0);
         assert_eq!(crate::DllCanUnloadNow(), 0);
     }
+}
+
+#[test]
+fn contracts() {
+    let _guard = serial();
+    unsafe {
+        let p = crate::Object::alloc(false);
+        let mut b = stereo();
+        let cb = Callbacks {
+            swap: Some(count),
+            ..Default::default()
+        };
+        let (mut min, mut max, mut pref, mut step) = (0, 0, 0, 0);
+        assert_eq!((API.sizes)(p, &mut min, &mut max, &mut pref, &mut step), 0);
+        assert_eq!((min, max, step), (128, 2048, -1));
+        assert!(matches!(pref, 128 | 256 | 512 | 1024 | 2048));
+        let mut ch = Channel {
+            ch: 2,
+            ..Default::default()
+        };
+        assert_eq!((API.channel)(p, &mut ch), -998);
+        assert_eq!((API.output_ready)(p), -1000);
+        let mut out = [0u32; 5];
+        for code in [0x554d4301, 0x554d4303] {
+            assert_eq!((API.future)(p, code, out.as_mut_ptr().cast()), 0x3f4847a0)
+        }
+        assert_eq!((API.future)(p, 999, out.as_mut_ptr().cast()), -1000);
+        assert_eq!((API.create)(p, b.as_mut_ptr(), 2, 384, &cb), -998);
+        for n in [128, 256, 512, 1024, 2048] {
+            assert_eq!((API.create)(p, b.as_mut_ptr(), 2, n, &cb), 0);
+            assert_eq!((API.create)(p, b.as_mut_ptr(), 2, n, &cb), -997);
+            (API.dispose)(p);
+        }
+        assert_eq!((API.can_rate)(p, 44100.), -995);
+        assert_eq!((API.set_rate)(p, 96000.), -995);
+        for hz in [44100, 48000] {
+            RATE.store(hz, Relaxed);
+            assert_eq!((API.set_rate)(p, hz as f64), 0);
+            let mut actual = 0.;
+            assert_eq!((API.rate)(p, &mut actual), 0);
+            assert_eq!(actual, hz as f64);
+        }
+        (API.release)(p);
+    }
+}
+#[test]
+fn native_failures() {
+    let _guard = serial();
+    unsafe {
+        let p = open_host(&Callbacks {
+            swap: Some(count),
+            ..Default::default()
+        });
+        for (setting, value, expected) in [
+            (&RATE, 44100, [4, (-995i32) as u32, 44100]),
+            (&KIND, 16, [6, 0, 16]),
+            (&OPEN_ERROR, -42, [2, (-42i32) as u32, 0]),
+        ] {
+            let old = setting.swap(value, Relaxed);
+            let rc = (API.start)(p);
+            setting.store(old, Relaxed);
+            assert_ne!(rc, 0);
+            let mut data = [0u32; 3];
+            assert_eq!(
+                (API.future)(p, DIAGNOSTICS, data.as_mut_ptr().cast()),
+                SUCCESS
+            );
+            assert_eq!(data, expected);
+        }
+        (API.release)(p);
+    }
+}
+
+#[test]
+fn first_block_clock() {
+    let _guard = serial();
+    unsafe {
+        let p = open_host(&Callbacks {
+            swap: Some(count),
+            ..Default::default()
+        });
+        let read = || {
+            let (mut a, mut b) = (Stamp(0, 0), Stamp(0, 0));
+            let rc = (API.position)(p, &mut a, &mut b);
+            (rc, a.1, (b.0, b.1))
+        };
+        assert_eq!(read().0, -996);
+        for _ in 0..2 {
+            let gate = arm(Point::BetweenBlocks);
+            assert_eq!((API.start)(p), 0);
+            assert!(gate.reached.wait(1500));
+            let first = read();
+            for _ in 0..1000 {
+                assert_eq!(read(), first)
+            }
+            gate.go.signal();
+            assert_eq!((first.0, first.1), (0, 0));
+            assert_ne!(first.2, (0, 0));
+            assert_eq!((API.stop)(p), 0);
+            assert_eq!(read().0, -996);
+        }
+        (API.release)(p);
+    }
+}
+
+#[test]
+fn native_latency_profiles() {
+    let _guard = serial();
+    unsafe {
+        let p = crate::Object::alloc(false);
+        let mut b = stereo();
+        for (hz, bypass, out) in [(44100, false, 609), (44100, true, 521), (48000, true, 521)] {
+            RATE.store(hz, Relaxed);
+            assert!(crate::object(p).apply(if bypass { 26 } else { 10 }, false));
+            assert_eq!((API.set_rate)(p, hz as f64), 0);
+            let cb = Callbacks {
+                swap: Some(count),
+                ..Default::default()
+            };
+            assert_eq!((API.create)(p, b.as_mut_ptr(), 2, 128, &cb), 0);
+            plays(p);
+            let (mut a, mut v) = (0, 0);
+            assert_eq!((API.latency)(p, &mut a, &mut v), 0);
+            assert_eq!(v, out);
+            (API.dispose)(p);
+        }
+        (API.release)(p);
+    }
+}
+
+#[test]
+fn fallback_preserves_native_diagnostic() {
+    let _guard = serial();
+    let ev = || Arc::new(Event::new(true).unwrap());
+    let mut e = crate::Engine::new(
+        Arc::new(crate::Buffers::new(128, Callbacks::default())),
+        Arc::default(),
+        ev(),
+        ev(),
+    );
+    OPEN_ERROR.store(-42, Relaxed);
+    let rc = unsafe { crate::native::run(&mut e) };
+    OPEN_ERROR.store(0, Relaxed);
+    assert_eq!(rc, Err(-42));
+    assert!(e.online());
+    assert_eq!(e.stats.status.load(Relaxed), 0);
+    assert_eq!(
+        std::array::from_fn(|i| e.stats.native_error[i].load(Acquire)),
+        [2, (-42i32) as u32, 0]
+    );
 }

@@ -23,7 +23,7 @@
 4. In FL Studio x64, go to **F10 → Audio**. Choose **UMC22 Pulse** and **48000 Hz**. Click **Show ASIO panel**, select **256**, enable **MIC/LINE + Instrument** and click **Apply**.
 
 > [!IMPORTANT]
-> Pulse supports **48 kHz only**. If direct ASIO fails to start, Pulse tries **WASAPI shared**. Version 4.0 identifies active Behringer devices by name. See [how Pulse selects devices](docs/technical.md#wasapi).
+> Source builds default to **48 kHz**. Select **44.1 kHz** in the DAW when supported by the selected backend. If direct ASIO fails, the panel and Check show why Pulse switched to WASAPI. For multiple cards, [select a USB Container ID](docs/technical.md#wasapi).
 
 ## Recording with Microsoft USB Audio (source build)
 
@@ -54,7 +54,7 @@ The screenshot shows version 3.5. In 4.0, **I/O errors** appears on its own line
 3. To monitor directly, turn on **Direct Monitor** on the UMC22 and disable monitoring for the same input in FL Studio to avoid hearing it twice.
 4. Arm the insert for recording. Choose **Record → Audio, into the playlist as an audio clip** and record a short take. Check the level and timing against your project.
 
-The stereo limiter caps playback peaks at **−1 dBFS** with **2 ms** of lookahead. It leaves the microphone recording untouched. If the input clips, turn down **Gain** on the interface.
+By default, the stereo limiter caps playback peaks at **−1 dBFS** with **2 ms** of lookahead. It leaves the microphone recording untouched. Lower playback volume before enabling **Bypass limiter**. Peaks can reach 0 dBFS. If the input clips, turn down **Gain** on the interface.
 
 ## Troubleshooting
 

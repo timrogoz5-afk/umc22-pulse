@@ -44,7 +44,7 @@ impl Host {
             (self.api.sizes)(self.p, &mut a, &mut b, &mut n, &mut step),
             0
         );
-        assert_eq!((a, b, step), (n, n, 0));
+        assert_eq!((a, b, step), (128, 2048, -1));
         n
     }
     pub unsafe fn channels(&self) -> (i32, i32) {

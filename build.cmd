@@ -3,8 +3,8 @@ setlocal
 cd /d "%~dp0"
 set "CARGO_TARGET_DIR=%CD%\target"
 cargo build --release --locked || exit /b 1
-cargo test --release --locked --lib || exit /b 1
-for %%F in (UMC22Pulse.dll Check.exe MicTest.exe ResetTest.exe QueueTest.exe) do (
+cargo test --release --locked --lib --bin Loopback || exit /b 1
+for %%F in (UMC22Pulse.dll Check.exe MicTest.exe ResetTest.exe QueueTest.exe Loopback.exe) do (
     copy /y "target\release\%%F" "%%F" >nul || exit /b 1
 )
 ResetTest.exe || exit /b 1

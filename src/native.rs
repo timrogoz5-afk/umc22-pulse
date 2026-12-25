@@ -46,6 +46,9 @@ impl Ring {
             .load(Acquire)
             .wrapping_sub(self.read.load(Acquire))
     }
+    fn available(&self) -> usize {
+        (self.len() as isize).max(0) as usize
+    }
     fn put(&self, i: usize, x: Frame) {
         self.data[i % CAP].store(
             x[0].to_bits() as u64 | (x[1].to_bits() as u64) << 32,
@@ -98,7 +101,9 @@ impl Bridge {
         }
         let w = self.input.write.load(Relaxed);
         let r = self.output.read.load(Relaxed);
-        let take = self.output.len().min(n);
+        // Silence consumes time too. A negative distance is audio the
+        // producer still owes, which must never be played late.
+        let take = self.output.available().min(n);
         let space = self.input.len() <= CAP - n;
         if take < n {
             self.stats.empty.fetch_add(1, Relaxed);
@@ -119,7 +124,7 @@ impl Bridge {
                 self.io[ch][i].add(j).write((sample * 2147483648.) as i32);
             }
         }
-        self.output.read.store(r.wrapping_add(take), Release);
+        self.output.read.store(r.wrapping_add(n), Release);
         if space {
             self.input.write.store(w.wrapping_add(n), Release)
         } else {
@@ -133,7 +138,7 @@ impl Bridge {
     }
     fn mix_with(&self, e: &mut Engine, before_publish: impl FnOnce()) -> Result<(), i32> {
         let n = e.buffers.n;
-        if self.output.len() > CAP - n {
+        if self.output.available() > CAP - n {
             return Err(FAIL);
         }
         let mut r = self.input.read.load(Relaxed);
@@ -153,7 +158,7 @@ impl Bridge {
         }
         self.stats
             .minimum
-            .fetch_min(self.output.len() as u32, Relaxed);
+            .fetch_min(self.output.available() as u32, Relaxed);
         self.output.write.store(w.wrapping_add(n), Release);
         Ok(())
     }
@@ -208,28 +213,68 @@ impl Drop for Session<'_> {
 #[cfg(not(test))]
 unsafe fn open() -> Result<IUnknown, i32> {
     let mut p = null_mut();
-    if CoCreateInstance(&BEHRINGER, null_mut(), 1, &BEHRINGER, &mut p) < 0 || p.is_null() {
+    let hr = CoCreateInstance(&BEHRINGER, null_mut(), 1, &BEHRINGER, &mut p);
+    if hr < 0 {
+        return Err(hr);
+    }
+    if p.is_null() {
         return Err(FAIL);
     }
     Ok(IUnknown::from_raw(p))
 }
 #[cfg(test)]
 use crate::mock::open;
+pub unsafe fn supports(hz: u32) -> bool {
+    let Ok(_lock) = SESSION.try_lock() else {
+        return false;
+    };
+    let Ok(device) = open() else { return false };
+    let p = device.as_raw();
+    let api = &**p.cast::<*const Asio>();
+    let mut current = 0.;
+    (api.init)(p, null_mut()) != 0
+        && (api.rate)(p, &mut current) == 0
+        && (current == hz as f64 || (api.can_rate)(p, hz as f64) == 0)
+}
 pub unsafe fn run(e: &mut Engine) -> Result<(), i32> {
-    let _exclusive = SESSION.try_lock().map_err(|_| FAIL)?;
-    let device = open()?;
+    let stats = e.stats.clone();
+    let fail = |stage: u32, code: i32, value: i32| {
+        let [at, reason, actual] = &stats.native_error;
+        reason.store(code as u32, Relaxed);
+        actual.store(value as u32, Relaxed);
+        at.store(stage, Release);
+        if code == 0 {
+            FAIL
+        } else {
+            code
+        }
+    };
+    let _exclusive = SESSION.try_lock().map_err(|_| fail(1, BUSY, 0))?;
+    let device = open().map_err(|hr| fail(2, hr, 0))?;
     let p = device.as_raw();
     let api = &**p.cast::<*const Asio>();
     let (mut hz, mut a, mut b, mut size, mut step) = (0., 0, 0, 0, 0);
     let n = e.buffers.n;
-    if (api.init)(p, null_mut()) == 0
-        || (api.rate)(p, &mut hz) != 0
-        || hz != 48000.
-        || (api.sizes)(p, &mut a, &mut b, &mut size, &mut step) != 0
-        || size <= 0
-        || size as usize > n.max(256)
-    {
-        return Err(FAIL);
+    if (api.init)(p, null_mut()) == 0 {
+        return Err(fail(3, FAIL, 0));
+    }
+    let wanted = stats.rate() as f64;
+    let mut rc = (api.rate)(p, &mut hz);
+    if rc == 0 && hz != wanted {
+        rc = (api.can_rate)(p, wanted);
+        if rc == 0 {
+            rc = (api.set_rate)(p, wanted)
+        }
+        if rc == 0 {
+            rc = (api.rate)(p, &mut hz)
+        }
+    }
+    if rc != 0 || hz != wanted {
+        return Err(fail(4, rc, hz as i32));
+    }
+    let rc = (api.sizes)(p, &mut a, &mut b, &mut size, &mut step);
+    if rc != 0 || size <= 0 || size as usize > n.max(256) {
+        return Err(fail(5, rc, size));
     }
     let packet = size as usize;
     let mut hw = stereo();
@@ -240,8 +285,9 @@ pub unsafe fn run(e: &mut Engine) -> Result<(), i32> {
             input: buf.input,
             ..Default::default()
         };
-        if (api.channel)(p, &mut info) != 0 || info.kind != 18 {
-            return Err(FAIL);
+        let rc = (api.channel)(p, &mut info);
+        if rc != 0 || info.kind != 18 {
+            return Err(fail(6, rc, info.kind));
         }
     }
     let cb = Callbacks {
@@ -251,8 +297,12 @@ pub unsafe fn run(e: &mut Engine) -> Result<(), i32> {
         time: None,
     };
     // Opening may outlive the host's patience. Do not start a cancelled stream.
-    if e.quit.wait(0) || (api.create)(p, hw.as_mut_ptr(), count as i32, size, &cb) != 0 {
-        return Err(FAIL);
+    if e.quit.wait(0) {
+        return Err(ABORTED);
+    }
+    let rc = (api.create)(p, hw.as_mut_ptr(), count as i32, size, &cb);
+    if rc != 0 {
+        return Err(fail(7, rc, size));
     }
     let mut session = Session {
         device: &device,
@@ -262,17 +312,22 @@ pub unsafe fn run(e: &mut Engine) -> Result<(), i32> {
     if hw[..count]
         .iter()
         .any(|b| b.data.into_iter().any(|p| p.is_null()))
-        || (api.latency)(p, &mut a, &mut b) != 0
-        || a < 0
-        || b < 0
     {
-        return Err(FAIL);
+        return Err(fail(7, FAIL, size));
     }
-    *OWNER.write().unwrap() = Some(Bridge::new(e, packet, &hw)?);
+    let rc = (api.latency)(p, &mut a, &mut b);
+    if rc != 0 || a < 0 || b < 0 {
+        return Err(fail(8, rc, a.min(b)));
+    }
+    *OWNER.write().unwrap() = Some(Bridge::new(e, packet, &hw).map_err(|hr| fail(11, hr, 0))?);
     let guard = OWNER.read().unwrap();
     let bridge = guard.as_ref().unwrap();
-    if e.quit.wait(0) || (api.start)(p) != 0 {
-        return Err(FAIL);
+    if e.quit.wait(0) {
+        return Err(ABORTED);
+    }
+    let rc = (api.start)(p);
+    if rc != 0 {
+        return Err(fail(9, rc, 0));
     }
     session.running = true;
     let waits = [e.quit.0, bridge.wake.0];
@@ -280,12 +335,13 @@ pub unsafe fn run(e: &mut Engine) -> Result<(), i32> {
         || e.quit.wait(250)
         || bridge.reset.load(Acquire)
     {
-        return Err(FAIL);
+        return Err(fail(10, FAIL, bridge.reset.load(Acquire) as i32));
     }
     e.stats.direct_in.store(a as u32 + n as u32, Relaxed);
-    e.stats
-        .direct_out
-        .store(b as u32 + (lead(n, packet) - n + DELAY) as u32, Relaxed);
+    e.stats.direct_out.store(
+        b as u32 + (lead(n, packet) - n + e.stats.delay()) as u32,
+        Relaxed,
+    );
     bridge.streaming.store(true, Release);
     if !e.online() {
         return Ok(());
@@ -301,6 +357,8 @@ pub unsafe fn run(e: &mut Engine) -> Result<(), i32> {
                     if let Err(hr) = bridge.mix(e) {
                         break 'stream Err(hr);
                     }
+                    #[cfg(test)]
+                    crate::mock::pause(crate::mock::Point::BetweenBlocks);
                 }
             }
             _ => break Err(FAIL),
